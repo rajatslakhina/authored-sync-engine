@@ -122,7 +122,7 @@ Whatever the agent reads goes wherever the agent runs: with a cloud model, the f
 ## Use it
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/authored-sync-engine.git", from: "2.1.0")
+.package(url: "https://github.com/rajatslakhina/authored-sync-engine.git", from: "2.1.1")
 ```
 
 ```swift
