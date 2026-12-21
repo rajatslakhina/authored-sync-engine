@@ -12,26 +12,28 @@ public struct RetryPolicy: Hashable, Sendable {
     public init(initialDelay: TimeInterval = 1, maxDelay: TimeInterval = 300, maxAttempts: Int = 5) {
         let initial = initialDelay.isFinite && initialDelay > 0 ? initialDelay : 1
         self.initialDelay = initial
-        self.maxDelay = maxDelay.isFinite && maxDelay >= initial ? maxDelay : initial
+        self.maxDelay = maxDelay.isFinite ? max(maxDelay, initial) : initial
         self.maxAttempts = max(1, maxAttempts)
     }
 
     /// The wait after `failures` consecutive failures: `initialDelay * 2^(failures-1)`, capped at
-    /// `maxDelay`; 0 when there has been no failure. Doubling stops at the cap, so a huge failure
-    /// count cannot overflow or loop for long.
+    /// `maxDelay`; 0 when there has been no failure. Computed in floating point with no loop: a
+    /// huge exponent gives infinity, which the cap turns back into `maxDelay`.
     public func delay(afterFailures failures: Int) -> TimeInterval {
         guard failures > 0 else { return 0 }
-        var delay = initialDelay
-        var step = 1
-        while step < failures, delay < maxDelay {
-            delay *= 2
-            step += 1
-        }
-        return min(delay, maxDelay)
+        let exponent = Double(min(failures - 1, 4096))
+        return min(initialDelay * pow(2, exponent), maxDelay)
     }
 }
 
+public enum ConfigurationError: Error, Hashable, Sendable {
+    /// The device ID is empty or only whitespace.
+    case emptyDeviceID
+}
+
 public struct SyncConfiguration: Hashable, Sendable {
+    /// Generate one per install and keep it with the snapshot. Never share it between installs or
+    /// devices: idempotency keys are derived from it.
     public let deviceID: String
     /// Writes that would put more mutations than this in the outbox are refused. At least 1.
     public let maxPendingMutations: Int
@@ -42,12 +44,19 @@ public struct SyncConfiguration: Hashable, Sendable {
     public let historyRetention: Int
     /// Conflict records kept for display (oldest dropped first). At least 1.
     public let conflictRetention: Int
+    /// Remote changes requested per pull. At least 1.
+    public let maxPullBatch: Int
     public let retry: RetryPolicy
 
+    /// Throws `ConfigurationError.emptyDeviceID` for an empty or whitespace-only device ID.
     public init(deviceID: String, maxPendingMutations: Int = 500, maxBatchSize: Int = 50,
-                historyRetention: Int = 100, conflictRetention: Int = 50,
-                retry: RetryPolicy = RetryPolicy()) {
+                historyRetention: Int = 100, conflictRetention: Int = 50, maxPullBatch: Int = 500,
+                retry: RetryPolicy = RetryPolicy()) throws {
+        guard !deviceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ConfigurationError.emptyDeviceID
+        }
         self.deviceID = deviceID
+        self.maxPullBatch = max(1, maxPullBatch)
         self.maxPendingMutations = max(1, maxPendingMutations)
         self.maxBatchSize = max(1, maxBatchSize)
         self.historyRetention = max(0, historyRetention)

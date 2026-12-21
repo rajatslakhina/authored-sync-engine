@@ -3,7 +3,9 @@ import Observation
 import AuthoredSync
 
 /// Drives the console: one `SyncEngine` (this phone), one `InMemorySyncServer` (the backend,
-/// in-process), and scripted scenarios that make each guarantee visible.
+/// in-process), and scripted scenarios that make each guarantee visible. This module is the demo
+/// console, not a general UI kit: its field names (`title`, `status`, `owner`) and wording suit
+/// the demo, and its look may change in any minor release.
 @MainActor
 @Observable
 public final class SyncConsoleModel {
@@ -93,12 +95,19 @@ public final class SyncConsoleModel {
         }
     }
 
+    /// Taking the network down makes every push fail. Bringing it back also returns parked
+    /// writes to the queue and syncs, which is what an app should do when connectivity returns.
     public func setNetworkDown(_ down: Bool) async {
         await perform {
             networkDown = down
             await server.clearFaults()
-            if down { await server.inject(.failPush, times: 1_000) }
-            note(down ? "Network: pushes now fail" : "Network: restored")
+            if down {
+                await server.inject(.failPush, times: 1_000)
+                note("Network: pushes now fail")
+            } else {
+                note("Network: restored; \(await engine.retryParked()) parked write(s) re-queued")
+                note(describe(await engine.sync(ignoringBackoff: true)))
+            }
         }
     }
 
@@ -112,11 +121,14 @@ public final class SyncConsoleModel {
 
     public func undoLatestAgentChange() async {
         await perform {
+            // Only an agent change the server confirmed can be undone.
             guard let entry = await engine.state().history.last(where: {
-                if case .agent = $0.author { return $0.origin == .thisDevice && $0.undoneBy == nil }
+                if case .agent = $0.author {
+                    return $0.origin == .thisDevice && $0.undoneBy == nil && $0.status == .confirmed
+                }
                 return false
             }) else {
-                note("No agent change to undo")
+                note("No confirmed agent change to undo")
                 return
             }
             note("Undo agent change #\(entry.id): \(describe(await engine.undo(entry.id)))")
@@ -151,7 +163,9 @@ public final class SyncConsoleModel {
 
     // MARK: Private
 
+    /// Runs one action at a time; a tap while another action runs is ignored.
     private func perform(_ body: () async -> Void) async {
+        guard !isBusy else { return }
         isBusy = true
         await body()
         state = await engine.state()
@@ -178,6 +192,7 @@ public final class SyncConsoleModel {
         case .policyDenied(let f): "policy: agent may not write \(f)"
         case .staleRead(let f): "stale read: you changed \(f) after the agent read it"
         case .readOfDifferentEntity: "read of another entity"
+        case .readFromAnotherEngine: "read from another engine"
         case .outboxFull(let limit): "outbox full (\(limit))"
         }
     }
@@ -188,6 +203,7 @@ public final class SyncConsoleModel {
         case .notFound: "not found"
         case .notFromThisDevice: "not from this device"
         case .alreadyUndone: "already undone"
+        case .awaitingServer: "waiting for the server's answer first"
         case .nothingToUndo: "nothing left to undo"
         case .overwrittenSince(let f): "\(f) was changed since"
         case .refused(let refusal): "refused (\(describe(refusal)))"
@@ -200,6 +216,7 @@ public final class SyncConsoleModel {
         case .backingOff(let until): "Sync: backing off until \(until.formatted(date: .omitted, time: .standard))"
         case .completed(let s):
             "Sync: sent \(s.sent), confirmed \(s.confirmed), rejected \(s.rejected), received \(s.received)"
+                + (s.moreToPull ? ", more to pull" : "")
         case .failed(let f):
             "Sync failed (\(f.stage.rawValue)): \(f.sent) sent, \(f.newlyParked) parked"
         }

@@ -23,16 +23,22 @@ final class ReliabilityTests: XCTestCase {
 
     func testRestoredEngineResendsWithTheSameKeysAfterTheAppWasKilled() async throws {
         let server = InMemorySyncServer()
-        let config = SyncConfiguration(deviceID: "phone")
-        let engine = makeEngine(server)
+        let config = makeConfiguration()
+        let clock = TestClock()
+        let engine = makeEngine(server, clock: clock)
         _ = await engine.userWrite(change("title", "Once"), to: "t1")
         await server.inject(.dropPushResponse)
         _ = await engine.sync()
         let saved = await engine.snapshot()
         // The app is killed here; a new process restores the snapshot.
         let restored = try SyncEngine(configuration: config, transport: server, policy: plannerPolicy,
-                                      restoring: saved)
-        let report = await restored.sync(ignoringBackoff: true)
+                                      restoring: saved, clock: { clock.now })
+        let restoredSnapshot = await restored.snapshot()
+        XCTAssertEqual(restoredSnapshot, saved)
+        let early = await restored.sync()
+        XCTAssertEqual(early, .backingOff(until: clock.now.addingTimeInterval(1)))
+        clock.advance(1)
+        let report = await restored.sync()
         XCTAssertEqual(report.summary?.confirmed, 1)
         let applied = await server.appliedCount
         XCTAssertEqual(applied, 1)
@@ -45,7 +51,7 @@ final class ReliabilityTests: XCTestCase {
     func testSnapshotFromAnotherDeviceIsRefused() async throws {
         let engine = makeEngine(InMemorySyncServer(), deviceID: "phone-a")
         let saved = await engine.snapshot()
-        XCTAssertThrowsError(try SyncEngine(configuration: SyncConfiguration(deviceID: "phone-b"),
+        XCTAssertThrowsError(try SyncEngine(configuration: makeConfiguration(deviceID: "phone-b"),
                                             transport: InMemorySyncServer(), policy: plannerPolicy,
                                             restoring: saved)) { error in
             XCTAssertEqual(error as? SnapshotError, .deviceMismatch(expected: "phone-b", found: "phone-a"))
@@ -245,14 +251,15 @@ final class ReliabilityTests: XCTestCase {
     func testWritesMadeWhileAPushIsInFlightAreKeptAndSentNextTime() async throws {
         let server = InMemorySyncServer()
         let engine = makeEngine(server)
-        _ = await engine.userWrite(change("title", "first"), to: "t1")
-        await server.holdPushes()
+        let first = await engine.userWrite(change("title", "first"), to: "t1")
+        _ = try XCTUnwrap(first.transaction)
+        await server.holdNextPush()
         let syncing = Task { await engine.sync() }
-        await server.waitUntilPushIsHeld()
+        try await waitUntilHeld(server)
         _ = await engine.userWrite(change("title", "second"), to: "t1")
         let concurrent = await engine.sync()
         XCTAssertEqual(concurrent, .alreadyRunning)
-        await server.releaseHeldPushes()
+        await server.releaseHeldPush()
         let report = await syncing.value
         XCTAssertEqual(report.summary?.confirmed, 1)
         let local = await engine.state()
@@ -268,12 +275,14 @@ final class ReliabilityTests: XCTestCase {
         let engine = makeEngine(server)
         try await seed(server, engine)
         let read = await engine.read("t1")
-        _ = await engine.agentWrite(change("title", "Agent's"), to: "t1", agent: planner, basedOn: read)
-        await server.holdPushes()
+        let agentOutcome = await engine.agentWrite(change("title", "Agent's"), to: "t1", agent: planner,
+                                                   basedOn: read)
+        _ = try XCTUnwrap(agentOutcome.transaction)
+        await server.holdNextPush()
         let syncing = Task { await engine.sync() }
-        await server.waitUntilPushIsHeld()
+        try await waitUntilHeld(server)
         try await server.write("Person's", to: "title", of: "t1", by: .user, fromDevice: "web")
-        await server.releaseHeldPushes()
+        await server.releaseHeldPush()
         let report = await syncing.value
         XCTAssertEqual(report.summary?.rejected, 1)
         let title = await engine.state().values["t1"]?["title"]
@@ -313,6 +322,7 @@ final class ReliabilityTests: XCTestCase {
         let agentOutcome = await engine.agentWrite(change("title", "Agent's"), to: "t1",
                                                              agent: planner, basedOn: read)
         let agentID = try XCTUnwrap(agentOutcome.transaction)
+        _ = await engine.sync()
         _ = await engine.userWrite(change("title", "Agent's"), to: "t1") // same value, later write
         let undo = await engine.undo(agentID)
         XCTAssertEqual(undo, .overwrittenSince(field: "title"))

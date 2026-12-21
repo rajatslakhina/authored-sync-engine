@@ -18,12 +18,15 @@ public struct SyncSummary: Hashable, Sendable {
     public let rejected: Int
     /// Remote changes applied to the local store.
     public let received: Int
+    /// The server has more changes than one pull returns (`maxPullBatch`); sync again for them.
+    public let moreToPull: Bool
 
-    public init(sent: Int, confirmed: Int, rejected: Int, received: Int) {
+    public init(sent: Int, confirmed: Int, rejected: Int, received: Int, moreToPull: Bool = false) {
         self.sent = sent
         self.confirmed = confirmed
         self.rejected = rejected
         self.received = received
+        self.moreToPull = moreToPull
     }
 }
 
@@ -127,6 +130,8 @@ public enum SnapshotError: Error, Hashable, Sendable {
 ///   change the device had not seen yet arrived first.
 public actor SyncEngine {
     public let configuration: SyncConfiguration
+    /// Identifies this instance, so it accepts only reads it produced.
+    private let instanceID = UUID()
     private let transport: any SyncTransport
     private let policy: any WritePolicy
     private let clock: @Sendable () -> Date
@@ -184,7 +189,7 @@ public actor SyncEngine {
             fields[name] = FieldSnapshot(value: record.value, version: record.serverVersion,
                                          pendingKey: lastPending(FieldKey(entity: entity, field: name))?.key)
         }
-        return EntityRead(entity: entity, fields: fields, tick: tick)
+        return EntityRead(engineID: instanceID, entity: entity, fields: fields, tick: tick)
     }
 
     public func state() -> EngineState {
@@ -220,12 +225,13 @@ public actor SyncEngine {
     }
 
     /// Undo one history entry written on this device, by recording a user write that restores
-    /// the old values of the fields the server did not refuse. Refused if any of those fields was
-    /// written again since.
+    /// the old values of the fields the server did not refuse. Refused until the server has
+    /// answered the entry, and refused if any of those fields was written again since.
     public func undo(_ transactionID: UInt64) -> UndoOutcome {
         guard let entry = history.first(where: { $0.id == transactionID }) else { return .notFound }
         guard entry.origin == .thisDevice else { return .notFromThisDevice }
         guard entry.undoneBy == nil else { return .alreadyUndone }
+        guard entry.isSettled else { return .awaitingServer }
         let live = entry.changes.filter { !entry.rejectedFields.contains($0.field) }
         guard !live.isEmpty else { return .nothingToUndo }
         for change in live
@@ -281,9 +287,12 @@ public actor SyncEngine {
             }
         }
         let received: Int
+        let moreToPull: Bool
         do {
-            let response = try await transport.pull(since: pullCursor)
+            let response = try await transport.pull(since: pullCursor,
+                                                    limit: configuration.maxPullBatch)
             received = applyPull(response)
+            moreToPull = response.hasMore
         } catch {
             return .failed(recordFailure(stage: .pull, sent: []))
         }
@@ -291,7 +300,7 @@ public actor SyncEngine {
         retryNotBefore = nil
         pruneHistory()
         return .completed(SyncSummary(sent: batch.count, confirmed: confirmed, rejected: rejected,
-                                      received: received))
+                                      received: received, moreToPull: moreToPull))
     }
 
     // MARK: Private: writes
@@ -308,6 +317,7 @@ public actor SyncEngine {
             return .refused(.policyDenied(field: change.field))
         }
         if let read {
+            guard read.engineID == instanceID else { return .refused(.readFromAnotherEngine) }
             guard read.entity == entity else { return .refused(.readOfDifferentEntity) }
             for change in changes
             where (store[entity]?[change.field]?.lastHumanTick ?? 0) > read.tick {
@@ -410,26 +420,29 @@ public actor SyncEngine {
                 fieldRecord.serverVersion = version
                 store[mutation.entity, default: [:]][mutation.field] = fieldRecord
                 markAnswered(mutation, rejected: false)
-            case .rejected(_, let current):
+            case .rejected(let reason, let current):
                 rejected += 1
                 conflicts.append(ConflictRecord(key: mutation.key, entity: mutation.entity,
-                                                field: mutation.field, agentValue: mutation.value,
-                                                keptValue: current.value, author: mutation.author,
+                                                field: mutation.field, reason: reason,
+                                                refusedValue: mutation.value, author: mutation.author,
+                                                keptValue: current.value, keptAuthor: current.author,
                                                 date: clock()))
                 if conflicts.count > configuration.conflictRetention {
                     conflicts.removeFirst(conflicts.count - configuration.conflictRetention)
                 }
+                // A never-written field has no author; the restore is then not a human change.
                 let kept = RemoteChange(entity: mutation.entity, field: mutation.field,
                                         value: current.value, version: current.version,
-                                        author: current.author, deviceID: "")
+                                        author: current.author ?? mutation.author, deviceID: "")
+                let keptIsHuman = current.author?.isHuman == true
                 if hasPending(fieldKey) {
                     // A later local write stands for now; the server's value is applied once that
                     // write is answered, if it is still the newest.
                     holdBack(kept)
                 } else {
-                    // The agent's value is known to be refused: restore the server's value even
-                    // if this device already recorded that version.
-                    adopt(kept)
+                    // The refused value is known to be wrong: restore the server's value even if
+                    // this device already recorded that version.
+                    adopt(kept, human: keptIsHuman)
                 }
                 markAnswered(mutation, rejected: true)
             }
@@ -440,9 +453,8 @@ public actor SyncEngine {
     }
 
     private func markAnswered(_ mutation: Mutation, rejected: Bool) {
-        guard let index = history.firstIndex(where: {
-            $0.id == mutation.transaction && $0.origin == .thisDevice
-        }) else { return }
+        // Transaction IDs are unique across local and received entries.
+        guard let index = history.firstIndex(where: { $0.id == mutation.transaction }) else { return }
         history[index].answeredKeys.insert(mutation.key)
         if rejected { history[index].rejectedFields.append(mutation.field) }
     }
@@ -454,6 +466,8 @@ public actor SyncEngine {
         let retryAt = clock().addingTimeInterval(
             configuration.retry.delay(afterFailures: consecutiveFailures))
         retryNotBefore = retryAt
+        // Pruning also runs after failures, so a run of failed pulls cannot grow history.
+        pruneHistory()
         return SyncFailure(stage: stage, sent: sent.count, newlyParked: parked, retryAt: retryAt)
     }
 
@@ -480,7 +494,7 @@ public actor SyncEngine {
             if hasPending(fieldKey) {
                 holdBack(change)
             } else {
-                adopt(change)
+                adopt(change, human: change.author.isHuman)
                 received += 1
             }
         }
@@ -498,19 +512,19 @@ public actor SyncEngine {
         guard let change = deferred.removeValue(forKey: fieldKey) else { return }
         let known = store[fieldKey.entity]?[fieldKey.field]?.serverVersion ?? 0
         guard change.version > known else { return }
-        adopt(change)
+        adopt(change, human: change.author.isHuman)
     }
 
     /// Callers guarantee `change` is newer than what this device holds, or (after a refusal) is
     /// the server's current value, which must replace the refused agent value.
-    private func adopt(_ change: RemoteChange) {
+    private func adopt(_ change: RemoteChange, human: Bool) {
         tick = Saturating.increment(tick)
         var fieldRecord = store[change.entity]?[change.field] ?? FieldRecord()
         let old = fieldRecord.value
         fieldRecord.value = change.value
         fieldRecord.serverVersion = change.version
         fieldRecord.lastWriteTick = tick
-        if change.author.isHuman { fieldRecord.lastHumanTick = tick }
+        if human { fieldRecord.lastHumanTick = tick }
         store[change.entity, default: [:]][change.field] = fieldRecord
         history.append(HistoryEntry(id: takeTransactionID(), author: change.author,
                                     origin: .server, date: clock(), entity: change.entity,
@@ -525,6 +539,7 @@ public actor SyncEngine {
     private func pruneHistory() {
         let settled = history.indices.filter { history[$0].isSettled }
         let excess = settled.count - configuration.historyRetention
+        // Required: `prefix` traps on a negative count.
         guard excess > 0 else { return }
         let drop = Set(settled.prefix(excess))
         history = history.enumerated().filter { !drop.contains($0.offset) }.map(\.element)

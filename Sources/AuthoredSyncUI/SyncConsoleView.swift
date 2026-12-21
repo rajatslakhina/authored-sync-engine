@@ -12,19 +12,28 @@ public struct SyncConsoleView: View {
         NavigationStack {
             List {
                 statusSection
-                if let conflicts = model.state?.conflicts, !conflicts.isEmpty {
-                    Section("Agent writes the server refused") {
-                        ForEach(conflicts.reversed()) { conflict in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("\(conflict.entity.rawValue).\(conflict.field)").font(.caption.monospaced())
-                                Text("Agent wanted “\(conflict.agentValue ?? "—")”").font(.subheadline)
-                                Text("Kept the person's “\(conflict.keptValue ?? "—")”")
-                                    .font(.subheadline.weight(.semibold)).foregroundStyle(.green)
+                if let outbox = model.state?.outbox, !outbox.isEmpty {
+                    Section("Outbox (\(outbox.count) waiting)") {
+                        ForEach(outbox) { mutation in
+                            HStack {
+                                Text(mutation.key.description).font(.caption.monospaced())
+                                Text("\(mutation.entity.rawValue).\(mutation.field)").font(.caption)
+                                Spacer()
+                                Text(mutation.state == .parked ? "PARKED" : "try \(mutation.attempts)")
+                                    .font(.caption2.bold())
+                                    .foregroundStyle(mutation.state == .parked ? .red : .secondary)
                             }
                         }
                     }
                 }
-                Section("Tasks on this phone · server") {
+                if let conflicts = model.state?.conflicts, !conflicts.isEmpty {
+                    Section("Writes the server refused") {
+                        ForEach(conflicts.reversed()) { conflict in
+                            conflictRow(conflict)
+                        }
+                    }
+                }
+                Section("Tasks on this phone (orange: server differs)") {
                     ForEach(model.entityIDs, id: \.self) { entity in
                         taskRow(entity)
                     }
@@ -32,22 +41,6 @@ public struct SyncConsoleView: View {
                 Section("History (author-tagged, newest first)") {
                     ForEach((model.state?.history ?? []).reversed().prefix(6)) { entry in
                         historyRow(entry)
-                    }
-                }
-                Section("Outbox (\(model.state?.outbox.count ?? 0))") {
-                    let outbox = model.state?.outbox ?? []
-                    if outbox.isEmpty {
-                        Text("Empty: every write is confirmed").foregroundStyle(.secondary)
-                    }
-                    ForEach(outbox) { mutation in
-                        HStack {
-                            Text("\(mutation.key.description)").font(.caption.monospaced())
-                            Text("\(mutation.entity.rawValue).\(mutation.field)").font(.caption)
-                            Spacer()
-                            Text(mutation.state == .parked ? "PARKED" : "try \(mutation.attempts)")
-                                .font(.caption2.bold())
-                                .foregroundStyle(mutation.state == .parked ? .red : .secondary)
-                        }
                     }
                 }
                 Section("Activity") {
@@ -76,6 +69,33 @@ public struct SyncConsoleView: View {
                 }
                 if model.isBusy { ProgressView() }
             }
+            // The two newest events, so each scenario's outcome is visible without scrolling.
+            ForEach(Array(model.events.prefix(2).enumerated()), id: \.offset) { _, line in
+                Text(line).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func conflictRow(_ conflict: ConflictRecord) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("\(conflict.entity.rawValue).\(conflict.field)").font(.caption.monospaced())
+            Text("\(writerName(conflict.author)) wanted “\(conflict.refusedValue ?? "—")”").font(.subheadline)
+            switch conflict.reason {
+            case .supersededByHuman:
+                Text("Kept \(writerName(conflict.keptAuthor))'s “\(conflict.keptValue ?? "—")”")
+                    .font(.subheadline.weight(.semibold)).foregroundStyle(.green)
+            case .keyReused, .invalidMutation:
+                Text("Server refused it (\(conflict.reason.rawValue)); kept “\(conflict.keptValue ?? "—")”")
+                    .font(.subheadline.weight(.semibold)).foregroundStyle(.orange)
+            }
+        }
+    }
+
+    private func writerName(_ author: Author?) -> String {
+        switch author {
+        case .user: "the person"
+        case .agent(let id): "agent \(id.rawValue)"
+        case nil: "nobody"
         }
     }
 

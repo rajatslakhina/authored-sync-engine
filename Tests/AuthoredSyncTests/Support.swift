@@ -37,22 +37,52 @@ actor HookedTransport: SyncTransport {
         return PushResponse(results: kept)
     }
 
-    func pull(since cursor: UInt64) async throws -> PullResponse {
-        let response = try await server.pull(since: cursor)
+    func pull(since cursor: UInt64, limit: Int) async throws -> PullResponse {
+        let response = try await server.pull(since: cursor, limit: limit)
         guard reversePulls else { return response }
-        return PullResponse(changes: response.changes.reversed(), cursor: response.cursor)
+        return PullResponse(changes: response.changes.reversed(), cursor: response.cursor,
+                            hasMore: response.hasMore)
     }
+}
+
+func makeConfiguration(deviceID: String = "phone", maxPending: Int = 500, batch: Int = 50,
+                       retention: Int = 100, conflictRetention: Int = 50, pullBatch: Int = 500,
+                       retry: RetryPolicy = RetryPolicy(initialDelay: 1, maxDelay: 60, maxAttempts: 5))
+-> SyncConfiguration {
+    // Safe: every caller passes a non-empty device ID, the only thing the initializer rejects.
+    try! SyncConfiguration(deviceID: deviceID, maxPendingMutations: maxPending, maxBatchSize: batch,
+                           historyRetention: retention, conflictRetention: conflictRetention,
+                           maxPullBatch: pullBatch, retry: retry)
 }
 
 func makeEngine(_ transport: any SyncTransport, clock: TestClock = TestClock(),
                 deviceID: String = "phone", maxPending: Int = 500, batch: Int = 50,
-                retention: Int = 100, conflictRetention: Int = 50,
+                retention: Int = 100, conflictRetention: Int = 50, pullBatch: Int = 500,
                 retry: RetryPolicy = RetryPolicy(initialDelay: 1, maxDelay: 60, maxAttempts: 5))
 -> SyncEngine {
-    SyncEngine(configuration: SyncConfiguration(deviceID: deviceID, maxPendingMutations: maxPending,
-                                                maxBatchSize: batch, historyRetention: retention,
-                                                conflictRetention: conflictRetention, retry: retry),
+    SyncEngine(configuration: makeConfiguration(deviceID: deviceID, maxPending: maxPending, batch: batch,
+                                                retention: retention, conflictRetention: conflictRetention,
+                                                pullBatch: pullBatch, retry: retry),
                transport: transport, policy: plannerPolicy, clock: { clock.now })
+}
+
+struct NoPushHeld: Error {}
+
+/// Waits until the server holds a push, failing the test (instead of hanging) after 5 seconds.
+/// The sleep is only a bound; the wait itself is the server's latch.
+func waitUntilHeld(_ server: InMemorySyncServer, file: StaticString = #filePath,
+                   line: UInt = #line) async throws {
+    let held = await withTaskGroup(of: Bool.self) { group in
+        group.addTask { await server.waitUntilPushIsHeld(); return !Task.isCancelled }
+        group.addTask { try? await Task.sleep(for: .seconds(5)); return false }
+        let first = await group.next() ?? false
+        group.cancelAll()
+        return first
+    }
+    if !held {
+        XCTFail("no push was held within 5 s", file: file, line: line)
+        throw NoPushHeld()
+    }
 }
 
 /// Seeds `t1.title = "Draft"` on the server from another device and pulls it into the engine.

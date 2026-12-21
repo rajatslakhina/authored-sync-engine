@@ -114,7 +114,7 @@ public struct Mutation: Hashable, Sendable, Codable, Identifiable {
 }
 
 /// What a reader saw of one field.
-public struct FieldSnapshot: Hashable, Sendable, Codable {
+public struct FieldSnapshot: Hashable, Sendable {
     public let value: String?
     /// Last server version of this field known to this device when it was read.
     public let version: UInt64
@@ -123,10 +123,12 @@ public struct FieldSnapshot: Hashable, Sendable, Codable {
 }
 
 /// A consistent read of one entity. An agent must write `basedOn:` a read, which is how the
-/// engine and the server know what the agent saw. There is deliberately no public initializer:
-/// only `SyncEngine.read(_:)` produces one, so an agent cannot claim to have seen a newer version
-/// than it did.
-public struct EntityRead: Hashable, Sendable, Codable {
+/// engine and the server know what the agent saw. It has no public initializer and is not
+/// `Codable`, so only `SyncEngine.read(_:)` produces one, and an engine accepts only reads it
+/// produced itself: an agent cannot present a read claiming a newer version than it saw.
+public struct EntityRead: Hashable, Sendable {
+    /// The engine instance that produced this read.
+    let engineID: UUID
     public let entity: EntityID
     public let fields: [String: FieldSnapshot]
     /// The engine's change counter at the moment of the read.
@@ -145,6 +147,9 @@ public enum WriteRefusal: Hashable, Sendable {
     case staleRead(field: String)
     /// The read passed to `agentWrite` is of a different entity.
     case readOfDifferentEntity
+    /// The read passed to `agentWrite` was produced by another engine instance (for example one
+    /// from before the app restored a snapshot); its versions and counter cannot be trusted here.
+    case readFromAnotherEngine
     /// Accepting the write would put more than `limit` mutations in the outbox (backpressure).
     case outboxFull(limit: Int)
 }

@@ -7,9 +7,13 @@ public protocol SyncTransport: Sendable {
     /// Apply the mutations in array order and answer each one. A thrown error means the engine
     /// does not know which mutations were applied; it retries all of them with the same keys.
     func push(_ batch: PushBatch) async throws -> PushResponse
-    /// Every change with a version greater than `cursor`, in version order.
-    func pull(since cursor: UInt64) async throws -> PullResponse
+    /// At most `limit` changes with a version greater than `cursor`, in version order.
+    func pull(since cursor: UInt64, limit: Int) async throws -> PullResponse
 }
+
+// Requirement on implementations: `push` must answer every mutation in the batch, or throw. A
+// mutation left unanswered is resent by the next sync, possibly after later mutations of the same
+// entity were applied, which breaks the per-entity ordering guarantee.
 
 public struct PushBatch: Hashable, Sendable, Codable {
     public let deviceID: String
@@ -23,14 +27,20 @@ public struct PushBatch: Hashable, Sendable, Codable {
 public enum RejectionReason: String, Hashable, Sendable, Codable {
     /// An agent's write would overwrite a human write the agent had not seen.
     case supersededByHuman
+    /// The key was already used for a mutation with different content (for example the app
+    /// restored an old snapshot, or two installs share a device ID). Nothing was applied.
+    case keyReused
+    /// The mutation's key belongs to another device than the batch, or its base version is newer
+    /// than anything the server has for that field. Nothing was applied.
+    case invalidMutation
 }
 
-/// The server's current state of one field.
+/// The server's current state of one field (`version` 0 and `author` nil: never written).
 public struct ServerField: Hashable, Sendable, Codable {
     public let value: String?
     public let version: UInt64
-    public let author: Author
-    public init(value: String?, version: UInt64, author: Author) {
+    public let author: Author?
+    public init(value: String?, version: UInt64, author: Author?) {
         self.value = value
         self.version = version
         self.author = author
@@ -69,8 +79,11 @@ public struct PullResponse: Hashable, Sendable, Codable {
     public let changes: [RemoteChange]
     /// The cursor to pass to the next pull.
     public let cursor: UInt64
-    public init(changes: [RemoteChange], cursor: UInt64) {
+    /// More changes are waiting after `cursor`.
+    public let hasMore: Bool
+    public init(changes: [RemoteChange], cursor: UInt64, hasMore: Bool = false) {
         self.changes = changes
         self.cursor = cursor
+        self.hasMore = hasMore
     }
 }

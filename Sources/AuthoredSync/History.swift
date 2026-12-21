@@ -49,26 +49,34 @@ public struct HistoryEntry: Hashable, Sendable, Codable, Identifiable {
     }
 }
 
-/// A record shown to the user when the server refused an agent's write.
+/// A record shown to the user when the server refused a write (usually an agent's).
 public struct ConflictRecord: Hashable, Sendable, Codable, Identifiable {
     public var id: IdempotencyKey { key }
     public let key: IdempotencyKey
     public let entity: EntityID
     public let field: String
-    public let agentValue: String?
-    /// The value that stands, written by a human after the agent read the field.
-    public let keptValue: String?
+    public let reason: RejectionReason
+    /// The value the refused write tried to set.
+    public let refusedValue: String?
+    /// Who wrote the refused value.
     public let author: Author
+    /// The server's value, which stands.
+    public let keptValue: String?
+    /// Who wrote the value that stands (nil: the field was never written on the server).
+    public let keptAuthor: Author?
     public let date: Date
 
-    public init(key: IdempotencyKey, entity: EntityID, field: String, agentValue: String?,
-                keptValue: String?, author: Author, date: Date) {
+    public init(key: IdempotencyKey, entity: EntityID, field: String, reason: RejectionReason,
+                refusedValue: String?, author: Author, keptValue: String?, keptAuthor: Author?,
+                date: Date) {
         self.key = key
         self.entity = entity
         self.field = field
-        self.agentValue = agentValue
-        self.keptValue = keptValue
+        self.reason = reason
+        self.refusedValue = refusedValue
         self.author = author
+        self.keptValue = keptValue
+        self.keptAuthor = keptAuthor
         self.date = date
     }
 }
@@ -80,6 +88,10 @@ public enum UndoOutcome: Hashable, Sendable {
     /// Only changes written through this engine can be undone.
     case notFromThisDevice
     case alreadyUndone
+    /// The server has not answered this entry yet. Undo waits for the answer, because a
+    /// compensating write sent now could replace a person's newer edit that the server is about
+    /// to protect by refusing the original.
+    case awaitingServer
     /// The server refused every field of the entry, so there is nothing left to undo.
     case nothingToUndo
     /// A later write changed this field; undoing would overwrite it.

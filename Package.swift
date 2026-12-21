@@ -14,5 +14,6 @@ let package = Package(
         .target(name: "AuthoredSync"),
         .target(name: "AuthoredSyncUI", dependencies: ["AuthoredSync"]),
         .testTarget(name: "AuthoredSyncTests", dependencies: ["AuthoredSync"]),
+        .testTarget(name: "AuthoredSyncUITests", dependencies: ["AuthoredSyncUI", "AuthoredSync"]),
     ]
 )

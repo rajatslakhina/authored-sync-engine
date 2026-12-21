@@ -37,8 +37,14 @@ final class SyncTests: XCTestCase {
         _ = await engine.userWrite(change("title", "Mine"), to: "t1")
         let report = await engine.sync()
         XCTAssertEqual(report.summary?.received, 0)
-        let history = await engine.state().history
-        XCTAssertEqual(history.count, 1)
+        let state = await engine.state()
+        XCTAssertEqual(state.history.count, 1)
+        XCTAssertEqual(state.pullCursor, 1)
+        try await server.write("web", to: "status", of: "t2", by: .user, fromDevice: "web")
+        let next = await engine.sync()
+        XCTAssertEqual(next.summary?.received, 1)
+        let cursor = await engine.state().pullCursor
+        XCTAssertEqual(cursor, 2)
     }
 
     func testAgentWriteIsRefusedByTheServerWhenAPersonEditedOnAnotherDeviceAfterTheRead() async throws {
@@ -54,7 +60,7 @@ final class SyncTests: XCTestCase {
         let state = await engine.state()
         XCTAssertEqual(state.values["t1"]?["title"], "Person's")
         XCTAssertEqual(state.conflicts.count, 1)
-        XCTAssertEqual(state.conflicts.first?.agentValue, "Agent's")
+        XCTAssertEqual(state.conflicts.first?.refusedValue, "Agent's")
         XCTAssertEqual(state.conflicts.first?.keptValue, "Person's")
         let entry = state.history.first { $0.id == outcome.transaction }
         XCTAssertEqual(entry?.status, .rejected(fields: ["title"]))
@@ -141,8 +147,11 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(report.failure?.stage, .pull)
         XCTAssertEqual(report.failure?.sent, 0)
         XCTAssertEqual(report.failure?.retryAt, clock.now.addingTimeInterval(1))
-        let outbox = await engine.state().outbox
-        XCTAssertTrue(outbox.isEmpty)
+        let state = await engine.state()
+        XCTAssertTrue(state.outbox.isEmpty)
+        XCTAssertEqual(state.history.last?.status, .confirmed)
+        let onServer = await server.state(of: "title", of: "t1")
+        XCTAssertEqual(onServer?.value, "Mine")
     }
 
     func testMutationWithoutAnAnswerStaysQueuedAndCountsAnAttempt() async throws {
