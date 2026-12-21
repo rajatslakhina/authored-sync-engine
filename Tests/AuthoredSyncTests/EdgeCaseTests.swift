@@ -16,6 +16,69 @@ final class EdgeCaseTests: XCTestCase {
         _ = await engine.sync()
         let after = await engine.state().pullCursor
         XCTAssertEqual(after, 2)
+        let since = await transport.lastPullSince
+        XCTAssertEqual(since, 2) // the second pull asked only for changes after the cursor
+    }
+
+    func testADirectAgentWriteOnTheServerIsBasedOnTheCurrentVersion() async throws {
+        let server = InMemorySyncServer()
+        try await server.write("human", to: "title", of: "t1", by: .user)
+        let result = try await server.write("agent", to: "title", of: "t1", by: .agent(planner))
+        XCTAssertEqual(result, .applied(version: 2))
+    }
+
+    func testRetryParkedLeavesWaitingMutationsAttemptsAlone() async throws {
+        let server = InMemorySyncServer()
+        let engine = makeEngine(server, retry: RetryPolicy(initialDelay: 1, maxDelay: 1, maxAttempts: 3))
+        _ = await engine.userWrite(change("title", "x"), to: "t1")
+        await server.inject(.failPush)
+        _ = await engine.sync()
+        let returned = await engine.retryParked()
+        XCTAssertEqual(returned, 0)
+        let attempts = await engine.state().outbox.first?.attempts
+        XCTAssertEqual(attempts, 1)
+    }
+
+    func testKeysAndEntitiesSortByDeviceThenSequenceAndByName() {
+        let keys = [IdempotencyKey(deviceID: "b", sequence: 1), IdempotencyKey(deviceID: "a", sequence: 2),
+                    IdempotencyKey(deviceID: "a", sequence: 1)]
+        XCTAssertEqual(keys.sorted().map(\.description), ["a#1", "a#2", "b#1"])
+        XCTAssertEqual([EntityID("t2"), EntityID("t1")].sorted(), [EntityID("t1"), EntityID("t2")])
+    }
+
+    func testSnapshotsSavedBefore2_0_1WithoutTheDeferredHumanKeyStillDecode() async throws {
+        let engine = makeEngine(InMemorySyncServer())
+        _ = await engine.userWrite(change("title", "x"), to: "t1")
+        let data = try JSONEncoder().encode(await engine.snapshot())
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        object.removeValue(forKey: "deferredHuman")
+        let old = try JSONSerialization.data(withJSONObject: object)
+        let decoded = try JSONDecoder().decode(EngineSnapshot.self, from: old)
+        XCTAssertNil(decoded.deferredHuman)
+        let restored = try SyncEngine(configuration: makeConfiguration(), transport: InMemorySyncServer(),
+                                      policy: plannerPolicy, restoring: decoded)
+        let title = await restored.state().values["t1"]?["title"]
+        XCTAssertEqual(title, "x")
+    }
+
+    func testACollapsedPersonsChangeSurvivesASnapshotRestore() async throws {
+        let server = InMemorySyncServer()
+        let engine = makeEngine(server, retry: RetryPolicy(initialDelay: 1, maxDelay: 1, maxAttempts: 1))
+        try await seed(server, engine)
+        let readBeforeRestore = await engine.read("t1")
+        _ = await engine.agentWrite(change("title", "A1"), to: "t1", agent: planner, basedOn: readBeforeRestore)
+        await server.inject(.dropPushResponse)
+        _ = await engine.sync(ignoringBackoff: true)
+        try await server.write("Person's", to: "title", of: "t1", by: .user, fromDevice: "web")
+        try await server.write("Other agent", to: "title", of: "t1", by: .agent(AgentID("x")))
+        _ = await engine.sync(ignoringBackoff: true) // both held back as one, flagged human
+        let restored = try SyncEngine(configuration: makeConfiguration(), transport: server,
+                                      policy: plannerPolicy, restoring: await engine.snapshot())
+        let read = await restored.read("t1") // taken before the held-back change is applied
+        _ = await restored.retryParked()
+        _ = await restored.sync()
+        let late = await restored.agentWrite(change("title", "A2"), to: "t1", agent: planner, basedOn: read)
+        XCTAssertEqual(late, .refused(.staleRead(field: "title")))
     }
 
     func testARefusalRestoresTheServersValueAndVersionSoThePullDoesNotRepeatIt() async throws {
@@ -50,7 +113,9 @@ final class EdgeCaseTests: XCTestCase {
         let state = await restored.state()
         XCTAssertNil(state.values["t5"]?["title"])
         XCTAssertTrue(state.history.filter { $0.origin == .server && $0.entity == "t5" }.isEmpty)
-        XCTAssertEqual(state.conflicts.first?.keptAuthor, nil)
+        let conflict = try XCTUnwrap(state.conflicts.first)
+        XCTAssertNil(conflict.keptAuthor)
+        XCTAssertEqual(conflict.reason, .keyReused)
     }
 
     func testAnAgentWriteAfterARefusalWithAnAgentsValueStillCarriesTheVersionItRead() async throws {

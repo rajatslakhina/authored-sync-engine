@@ -282,7 +282,7 @@ final class HardeningTests: XCTestCase {
         await server.releaseHeldPush() // also frees a wrongly held second push, so nothing hangs
         let response = try await second.value
         XCTAssertEqual(response.results[other.key], .applied(version: 1))
-        let report = await syncing.value
+        let report = try await finished(syncing)
         XCTAssertEqual(report.summary?.confirmed, 1)
     }
 
@@ -302,8 +302,10 @@ final class HardeningTests: XCTestCase {
         let syncing = Task { await engine.sync() }
         let wasWoken = await eventually { woken.isDone }
         XCTAssertTrue(wasWoken, "a waiter registered before the push was not woken")
+        let left = await server.waitingCount
+        XCTAssertEqual(left, 0)
         await server.releaseHeldPush()
-        _ = await syncing.value
+        _ = try await finished(syncing)
     }
 
     func testWaitingForAPushThatIsAlreadyHeldReturnsAtOnce() async throws {
@@ -316,7 +318,7 @@ final class HardeningTests: XCTestCase {
         try await waitUntilHeld(server)
         try await waitUntilHeld(server) // already held: must not wait for another push
         await server.releaseHeldPush()
-        _ = await syncing.value
+        _ = try await finished(syncing)
     }
 
     func testCancellingAWaitForAHeldPushReturnsWithoutOne() async throws {
@@ -445,7 +447,7 @@ final class HardeningTests: XCTestCase {
         try await waitUntilHeld(server)
         clock.advance(100)
         await server.releaseHeldPush()
-        let report = await syncing.value
+        let report = try await finished(syncing)
         XCTAssertEqual(report.failure?.retryAt, clock.now.addingTimeInterval(1))
     }
 

@@ -21,6 +21,8 @@ actor HookedTransport: SyncTransport {
     private var dropAnswers: Set<IdempotencyKey> = []
     private var reversePulls = false
     private var cursorOverride: UInt64?
+    /// The cursor the engine passed to the latest pull.
+    private(set) var lastPullSince: UInt64?
 
     init(_ server: InMemorySyncServer) { self.server = server }
 
@@ -41,6 +43,7 @@ actor HookedTransport: SyncTransport {
     }
 
     func pull(since cursor: UInt64, limit: Int) async throws -> PullResponse {
+        lastPullSince = cursor
         var response = try await server.pull(since: cursor, limit: limit)
         if let cursorOverride {
             response = PullResponse(changes: response.changes, cursor: cursorOverride, hasMore: response.hasMore)
@@ -73,6 +76,38 @@ func makeEngine(_ transport: any SyncTransport, clock: TestClock = TestClock(),
 }
 
 struct NoPushHeld: Error {}
+struct TaskDidNotFinish: Error {}
+
+/// The task's value, or a test failure (instead of a hang) after 5 seconds.
+func finished<T: Sendable>(_ task: Task<T, Never>, file: StaticString = #filePath, line: UInt = #line)
+async throws -> T {
+    let box = ResultBox<T>()
+    let finished = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+        let once = Once()
+        Task {
+            box.value = await task.value
+            if once.claim() { continuation.resume(returning: true) }
+        }
+        Task {
+            try? await Task.sleep(for: .seconds(5))
+            if once.claim() { continuation.resume(returning: false) }
+        }
+    }
+    guard finished, let result = box.value else {
+        XCTFail("task did not finish within 5 s", file: file, line: line)
+        throw TaskDidNotFinish()
+    }
+    return result
+}
+
+final class ResultBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: T?
+    var value: T? {
+        get { lock.withLock { stored } }
+        set { lock.withLock { stored = newValue } }
+    }
+}
 
 /// Polls `condition` until it holds or `seconds` pass. Used only to observe that something did
 /// NOT block (where no latch exists to wait on); returns whether the condition held.

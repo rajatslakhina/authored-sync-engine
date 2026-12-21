@@ -260,7 +260,7 @@ final class ReliabilityTests: XCTestCase {
         let concurrent = await engine.sync()
         XCTAssertEqual(concurrent, .alreadyRunning)
         await server.releaseHeldPush()
-        let report = await syncing.value
+        let report = try await finished(syncing)
         XCTAssertEqual(report.summary?.confirmed, 1)
         let local = await engine.state()
         XCTAssertEqual(local.values["t1"]?["title"], "second")
@@ -283,7 +283,7 @@ final class ReliabilityTests: XCTestCase {
         try await waitUntilHeld(server)
         try await server.write("Person's", to: "title", of: "t1", by: .user, fromDevice: "web")
         await server.releaseHeldPush()
-        let report = await syncing.value
+        let report = try await finished(syncing)
         XCTAssertEqual(report.summary?.rejected, 1)
         let title = await engine.state().values["t1"]?["title"]
         XCTAssertEqual(title, "Person's")

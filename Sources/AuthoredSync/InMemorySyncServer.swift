@@ -109,12 +109,10 @@ public actor InMemorySyncServer: SyncTransport {
         if !held.isEmpty { return }
         let id = UUID()
         await withTaskCancellationHandler {
+            // If the task is already cancelled, `onCancel` runs first, and its hop onto this actor
+            // runs after this body has stored the continuation, so it still resumes it.
             await withCheckedContinuation { continuation in
-                if Task.isCancelled {
-                    continuation.resume()
-                } else {
-                    heldWaiters[id] = continuation
-                }
+                heldWaiters[id] = continuation
             }
         } onCancel: {
             Task { await self.cancelWaiter(id) }
