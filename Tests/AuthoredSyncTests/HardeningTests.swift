@@ -284,6 +284,7 @@ final class HardeningTests: XCTestCase {
         XCTAssertEqual(response.results[other.key], .applied(version: 1))
         let report = try await finished(syncing)
         XCTAssertEqual(report.summary?.confirmed, 1)
+        await server.releaseHeldPush() // nothing is held now: a second release must be a no-op
     }
 
     func testAWaiterRegisteredBeforeThePushIsWokenWhenItIsHeld() async throws {
