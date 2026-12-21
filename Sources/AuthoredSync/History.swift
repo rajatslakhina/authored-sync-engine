@@ -3,7 +3,8 @@ import Foundation
 /// One author-tagged entry in the local change history. Every write made through the engine and
 /// every change received from the server gets one (except that several remote changes to one
 /// field, held back behind an unanswered local write, are recorded as the newest of them), so the app can show who changed what and undo
-/// an agent's change. Only the engine creates entries: their settlement bookkeeping is internal.
+/// an agent's change. The engine creates entries; they are `Codable` so that `EngineSnapshot` can
+/// persist them, and decoding one bypasses nothing the engine relies on.
 public struct HistoryEntry: Hashable, Sendable, Codable, Identifiable {
     public struct Change: Hashable, Sendable, Codable {
         public let field: String
@@ -95,7 +96,7 @@ public enum UndoOutcome: Hashable, Sendable {
     case awaitingServer
     /// The server refused every field of the entry, so there is nothing left to undo.
     case nothingToUndo
-    /// A later write changed this field; undoing would overwrite it.
+    /// A later write that this device has seen changed this field; undoing would overwrite it.
     case overwrittenSince(field: String)
     case refused(WriteRefusal)
 }

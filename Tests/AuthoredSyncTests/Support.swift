@@ -20,6 +20,7 @@ actor HookedTransport: SyncTransport {
     private var afterPush: (@Sendable (InMemorySyncServer) async -> Void)?
     private var dropAnswers: Set<IdempotencyKey> = []
     private var reversePulls = false
+    private var cursorOverride: UInt64?
 
     init(_ server: InMemorySyncServer) { self.server = server }
 
@@ -27,6 +28,8 @@ actor HookedTransport: SyncTransport {
     func dropAnswer(for key: IdempotencyKey) { dropAnswers.insert(key) }
     /// Deliver pulled changes newest first, as a transport that does not preserve order might.
     func reversePullOrder() { reversePulls = true }
+    /// Answer pulls with this cursor instead of the server's (a transport that goes backwards).
+    func overridePullCursor(_ cursor: UInt64) { cursorOverride = cursor }
 
     func push(_ batch: PushBatch) async throws -> PushResponse {
         let response = try await server.push(batch)
@@ -38,7 +41,10 @@ actor HookedTransport: SyncTransport {
     }
 
     func pull(since cursor: UInt64, limit: Int) async throws -> PullResponse {
-        let response = try await server.pull(since: cursor, limit: limit)
+        var response = try await server.pull(since: cursor, limit: limit)
+        if let cursorOverride {
+            response = PullResponse(changes: response.changes, cursor: cursorOverride, hasMore: response.hasMore)
+        }
         guard reversePulls else { return response }
         return PullResponse(changes: response.changes.reversed(), cursor: response.cursor,
                             hasMore: response.hasMore)

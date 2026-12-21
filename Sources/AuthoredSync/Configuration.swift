@@ -21,7 +21,7 @@ public struct RetryPolicy: Hashable, Sendable {
     /// huge exponent gives infinity, which the cap turns back into `maxDelay`.
     public func delay(afterFailures failures: Int) -> TimeInterval {
         guard failures > 0 else { return 0 }
-        let exponent = Double(min(failures - 1, 4096))
+        let exponent = Double(failures - 1)
         return min(initialDelay * pow(2, exponent), maxDelay)
     }
 }

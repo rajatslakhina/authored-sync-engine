@@ -96,7 +96,7 @@ public actor InMemorySyncServer: SyncTransport {
 
     public var queuedFaultCount: Int { faults.count }
 
-    /// Callers currently suspended in `waitUntilPushIsHeld()`.
+    /// Callers currently suspended in `waitUntilPushIsHeld()` (added in 2.1.0).
     public var waitingCount: Int { heldWaiters.count }
 
     /// The next push waits, before applying anything, until `releaseHeldPush()`. Later pushes are

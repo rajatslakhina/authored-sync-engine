@@ -234,7 +234,9 @@ public actor SyncEngine {
 
     /// Undo one history entry written on this device, by recording a user write that restores
     /// the old values of the fields the server did not refuse. Refused until the server has
-    /// answered the entry, and refused if any of those fields was written again since.
+    /// answered the entry, and refused if any of those fields was written again since, as far as
+    /// this device has seen. An undo is a person's write: an edit from another device that has
+    /// not reached this one yet is overwritten (last arrival wins between people).
     public func undo(_ transactionID: UInt64) -> UndoOutcome {
         guard let entry = history.first(where: { $0.id == transactionID }) else { return .notFound }
         guard entry.origin == .thisDevice else { return .notFromThisDevice }
@@ -445,6 +447,8 @@ public actor SyncEngine {
                 // `supersededByHuman` means a person wrote the field after the agent's base, even
                 // if the value standing now is a later agent's: reads before it are stale.
                 let keptIsHuman = current.author?.isHuman == true || reason == .supersededByHuman
+                // Restoring a never-written field records no history entry: nobody made that change.
+                let keptHasAuthor = current.author != nil
                 if hasPending(fieldKey) {
                     // A later local write stands for now; the server's value is applied once that
                     // write is answered, if it is still the newest.
@@ -452,7 +456,7 @@ public actor SyncEngine {
                 } else {
                     // The refused value is known to be wrong: restore the server's value even if
                     // this device already recorded that version.
-                    adopt(kept, human: keptIsHuman)
+                    adopt(kept, human: keptIsHuman, recordHistory: keptHasAuthor)
                 }
                 markAnswered(mutation, rejected: true)
             }
@@ -530,7 +534,7 @@ public actor SyncEngine {
 
     /// Callers guarantee `change` is newer than what this device holds, or (after a refusal) is
     /// the server's current value, which must replace the refused agent value.
-    private func adopt(_ change: RemoteChange, human: Bool) {
+    private func adopt(_ change: RemoteChange, human: Bool, recordHistory: Bool = true) {
         tick = Saturating.increment(tick)
         var fieldRecord = store[change.entity]?[change.field] ?? FieldRecord()
         let old = fieldRecord.value
@@ -539,6 +543,7 @@ public actor SyncEngine {
         fieldRecord.lastWriteTick = tick
         if human { fieldRecord.lastHumanTick = tick }
         store[change.entity, default: [:]][change.field] = fieldRecord
+        guard recordHistory else { return }
         history.append(HistoryEntry(id: takeTransactionID(), author: change.author,
                                     origin: .server, date: clock(), entity: change.entity,
                                     changes: [HistoryEntry.Change(field: change.field,
