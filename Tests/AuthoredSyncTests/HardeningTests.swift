@@ -238,6 +238,34 @@ final class HardeningTests: XCTestCase {
         XCTAssertEqual(report.summary?.confirmed, 1)
     }
 
+    func testRestoreKeepsHeldBackChangesConflictsAndEveryCounter() async throws {
+        let server = InMemorySyncServer()
+        let clock = TestClock()
+        let engine = makeEngine(server, clock: clock,
+                                retry: RetryPolicy(initialDelay: 1, maxDelay: 1, maxAttempts: 1))
+        try await seed(server, engine)
+        let read = await engine.read("t1")
+        try await server.write("Person's", to: "title", of: "t1", by: .user, fromDevice: "web")
+        _ = await engine.agentWrite(change("title", "Agent's"), to: "t1", agent: planner, basedOn: read)
+        _ = await engine.sync() // a conflict
+        _ = await engine.userWrite(change("status", "mine"), to: "t1")
+        await server.inject(.dropPushResponse)
+        _ = await engine.sync(ignoringBackoff: true) // applied, answer lost, parked
+        try await server.write("web", to: "status", of: "t1", by: .user, fromDevice: "web")
+        _ = await engine.sync(ignoringBackoff: true) // nothing to push; the pull holds "web" back
+        let saved = await engine.snapshot()
+        XCTAssertFalse(saved.conflicts.isEmpty)
+        XCTAssertFalse(saved.deferred.isEmpty)
+        let restored = try SyncEngine(configuration: makeConfiguration(), transport: server,
+                                      policy: plannerPolicy, restoring: saved, clock: { clock.now })
+        let again = await restored.snapshot()
+        XCTAssertEqual(again, saved)
+        _ = await restored.retryParked()
+        _ = await restored.sync()
+        let status = await restored.state().values["t1"]?["status"]
+        XCTAssertEqual(status, "web") // the held-back change survived the restore and is applied
+    }
+
     func testReadFromAnotherEngineIsRefused() async {
         let server = InMemorySyncServer()
         let first = makeEngine(server)

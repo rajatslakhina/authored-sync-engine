@@ -79,7 +79,8 @@ public struct SyncConsoleView: View {
     private func conflictRow(_ conflict: ConflictRecord) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text("\(conflict.entity.rawValue).\(conflict.field)").font(.caption.monospaced())
-            Text("\(writerName(conflict.author)) wanted “\(conflict.refusedValue ?? "—")”").font(.subheadline)
+            Text("\(capitalizedFirst(writerName(conflict.author))) wanted “\(conflict.refusedValue ?? "—")”")
+                .font(.subheadline)
             switch conflict.reason {
             case .supersededByHuman:
                 Text("Kept \(writerName(conflict.keptAuthor))'s “\(conflict.keptValue ?? "—")”")
@@ -89,6 +90,10 @@ public struct SyncConsoleView: View {
                     .font(.subheadline.weight(.semibold)).foregroundStyle(.orange)
             }
         }
+    }
+
+    private func capitalizedFirst(_ text: String) -> String {
+        text.prefix(1).uppercased() + text.dropFirst()
     }
 
     private func writerName(_ author: Author?) -> String {
