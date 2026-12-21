@@ -79,16 +79,28 @@ func eventually(within seconds: Double = 5, _ condition: @Sendable () async -> B
     return await condition()
 }
 
+/// Resolves a continuation once, whichever of several racing tasks gets there first.
+final class Once: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    func claim() -> Bool { lock.withLock { if done { return false }; done = true; return true } }
+}
+
 /// Waits until the server holds a push, failing the test (instead of hanging) after 5 seconds.
-/// The sleep is only a bound; the wait itself is the server's latch.
+/// The sleep is only a bound; the wait itself is the server's latch. Neither racing task is
+/// awaited, so a waiter the server never resumes cannot block the test.
 func waitUntilHeld(_ server: InMemorySyncServer, file: StaticString = #filePath,
                    line: UInt = #line) async throws {
-    let held = await withTaskGroup(of: Bool.self) { group in
-        group.addTask { await server.waitUntilPushIsHeld(); return !Task.isCancelled }
-        group.addTask { try? await Task.sleep(for: .seconds(5)); return false }
-        let first = await group.next() ?? false
-        group.cancelAll()
-        return first
+    let held = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+        let once = Once()
+        Task {
+            await server.waitUntilPushIsHeld()
+            if once.claim() { continuation.resume(returning: true) }
+        }
+        Task {
+            try? await Task.sleep(for: .seconds(5))
+            if once.claim() { continuation.resume(returning: false) }
+        }
     }
     if !held {
         XCTFail("no push was held within 5 s", file: file, line: line)

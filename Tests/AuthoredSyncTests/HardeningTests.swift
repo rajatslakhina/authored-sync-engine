@@ -303,12 +303,16 @@ final class HardeningTests: XCTestCase {
         let server = InMemorySyncServer()
         let waiting = Task { await server.waitUntilPushIsHeld() }
         waiting.cancel()
-        let returned = await withTaskGroup(of: Bool.self) { group in
-            group.addTask { await waiting.value; return true }
-            group.addTask { try? await Task.sleep(for: .seconds(5)); return false }
-            let first = await group.next() ?? false
-            group.cancelAll()
-            return first
+        let returned = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            let once = Once()
+            Task {
+                await waiting.value
+                if once.claim() { continuation.resume(returning: true) }
+            }
+            Task {
+                try? await Task.sleep(for: .seconds(5))
+                if once.claim() { continuation.resume(returning: false) }
+            }
         }
         XCTAssertTrue(returned)
     }
