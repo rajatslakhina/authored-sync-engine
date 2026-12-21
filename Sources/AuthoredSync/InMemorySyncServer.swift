@@ -96,6 +96,9 @@ public actor InMemorySyncServer: SyncTransport {
 
     public var queuedFaultCount: Int { faults.count }
 
+    /// Callers currently suspended in `waitUntilPushIsHeld()`.
+    public var waitingCount: Int { heldWaiters.count }
+
     /// The next push waits, before applying anything, until `releaseHeldPush()`. Later pushes are
     /// not held.
     public func holdNextPush() { holdNext = true }

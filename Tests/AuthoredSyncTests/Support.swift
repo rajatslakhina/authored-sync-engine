@@ -84,6 +84,7 @@ final class Once: @unchecked Sendable {
     private let lock = NSLock()
     private var done = false
     func claim() -> Bool { lock.withLock { if done { return false }; done = true; return true } }
+    var isDone: Bool { lock.withLock { done } }
 }
 
 /// Waits until the server holds a push, failing the test (instead of hanging) after 5 seconds.

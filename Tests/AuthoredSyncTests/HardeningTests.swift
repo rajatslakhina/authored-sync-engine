@@ -286,6 +286,26 @@ final class HardeningTests: XCTestCase {
         XCTAssertEqual(report.summary?.confirmed, 1)
     }
 
+    func testAWaiterRegisteredBeforeThePushIsWokenWhenItIsHeld() async throws {
+        let server = InMemorySyncServer()
+        let engine = makeEngine(server)
+        let write = await engine.userWrite(change("title", "held"), to: "t1")
+        _ = try XCTUnwrap(write.transaction)
+        let woken = Once()
+        Task {
+            await server.waitUntilPushIsHeld()
+            _ = woken.claim()
+        }
+        let registered = await eventually { await server.waitingCount == 1 }
+        XCTAssertTrue(registered)
+        await server.holdNextPush()
+        let syncing = Task { await engine.sync() }
+        let wasWoken = await eventually { woken.isDone }
+        XCTAssertTrue(wasWoken, "a waiter registered before the push was not woken")
+        await server.releaseHeldPush()
+        _ = await syncing.value
+    }
+
     func testWaitingForAPushThatIsAlreadyHeldReturnsAtOnce() async throws {
         let server = InMemorySyncServer()
         let engine = makeEngine(server)
