@@ -73,16 +73,16 @@ An agent that edits user data is a second writer with different rights, and an e
 1. Refuse it (`invalidMutation`) if its key belongs to another device than the batch.
 2. If the key has been seen with the same content, answer with the stored result without applying it again. If it was seen with different content, refuse it (`keyReused`).
 3. Refuse it (`invalidMutation`) if its base version is newer than the server's version of that field.
-4. The writer's *effective base* is the newer of its base version and the version its predecessor produced, counting the predecessor only if it came from the same device and wrote the same entity and field.
+4. The writer's *effective base* is the newer of its base version and the version its predecessor produced, counting the predecessor only if it came from the same device, wrote the same entity and field, and was applied.
 5. A person's write applies. An agent's write applies unless the server has received a person's write to that field with a version newer than the effective base; then it is refused (`supersededByHuman`). Every refusal carries the server's value, version and author at the time of the decision (a replayed refusal repeats the stored one).
 
 **During `sync()`:**
 
 1. Only one sync runs at a time; a second call returns `.alreadyRunning`. After a failure, `sync()` returns `.backingOff` until the retry time, unless called with `ignoringBackoff: true`.
 2. Build one batch in write order, up to `maxBatchSize`. Skip every mutation of an entity once one of its mutations is parked, so the server does not see an entity's writes out of order (given a transport that answers every mutation or throws).
-3. Push. If the push throws, count an attempt for every mutation in the batch, park those that reach `maxAttempts`, and back off from the time the failure returned. A mutation the response does not answer also counts an attempt.
+3. Push. If the push throws, count an attempt for every mutation in the batch, park those that reach `maxAttempts`, back off from the time the failure returned, and skip the pull. A mutation the response does not answer also counts an attempt.
 4. For each answer: a confirmed write records its server version. A refused write is logged as a `ConflictRecord` (with the reason, and who wrote the value that stands); the field goes back to the server's value, unless a later local write to the same field is still waiting, in which case that write stands until it is answered.
-5. Pull one page of up to `maxPullBatch` changes; the summary says whether more are waiting. A remote change to a field with no waiting local write is applied and recorded in history with its author. A remote change to a field that still has a waiting local write is held back (newest version wins), and applied after that write is answered, if it is still newer.
+5. Pull one page of up to `maxPullBatch` changes; the summary says whether more are waiting. A remote change no newer than the version this device already knows is skipped (for example the echo of its own confirmed write). A newer one to a field with no waiting local write is applied and recorded in history with its author. A remote change to a field that still has a waiting local write is held back (newest version wins), and applied after that write is answered, if it is still newer.
 6. After every attempt, successful or not, drop the oldest settled history entries beyond `historyRetention`. An entry with an unanswered mutation is never dropped.
 
 **Undo** records a `.user` write with the old values of the fields the server did not refuse. It waits for the server's answer first (`awaitingServer`): a compensating write sent before the answer could replace a person's newer edit that the server is about to protect by refusing the original. It is refused if any of those fields was written since (`overwrittenSince`), so it does not wipe a later edit this device has already received. An undo is a person's write, so an edit made on another device that has not reached this phone yet is overwritten by it (last arrival wins between people).
@@ -107,8 +107,8 @@ An agent that edits user data is a second writer with different rights, and an e
 - **The agent allowlist is enforced on the client.** A real server should check it too.
 - **Device IDs must be unique per install, and the snapshot saved after every write.** If the app restores an older snapshot (or two installs share a device ID), sequence numbers repeat. The server then refuses the reused keys (`keyReused`) and the phone shows the server's value, so the write is reported rather than lost silently, but it is not applied, and every later write from this install is refused the same way until its sequence passes the old one; there is no automatic recovery. Save `snapshot()` after every write and every sync.
 - **A multi-field agent write is not atomic.** The server decides each field separately, so an agent setting title and status together can see one applied and one refused (`HistoryEntry.Status.rejected(fields:)`).
-- **Transport failures spend the retry budget.** With the defaults (5 attempts; backoff 1, 2, 4 and 8 s) five failed pushes in a row park every write that was in those five batches (up to `maxBatchSize`, 50 by default, per push), which is about 15 seconds of outage if the app syncs as soon as the backoff allows; writes outside those batches park later. Parked writes are not retried automatically; remote changes to their fields stay held back meanwhile. Call `retryParked()` when connectivity returns (the demo does this when the network comes back).
-- **No SwiftData adapter ships.** iOS 27's SwiftData history APIs could back this store; this package keeps its own store in memory and persists through `EngineSnapshot` (`Codable`).
+- **Transport failures spend the retry budget.** With the defaults (5 attempts; backoff 1, 2, 4 and 8 s) five failed pushes in a row park every write that was sent in all five of those pushes (a batch holds up to `maxBatchSize`, 50 by default), which is about 15 seconds of outage if the app syncs as soon as the backoff allows; a write that joined later parks once its own attempts reach five. Parked writes are not retried automatically; remote changes to their fields stay held back meanwhile. Call `retryParked()` when connectivity returns (the demo does this when the network comes back).
+- **No SwiftData adapter ships.** SwiftData's history API (iOS 18 and later) could back this store in an app that targets it; this package keeps its own store in memory and persists through `EngineSnapshot` (`Codable`).
 - **The reference server is not production.** `InMemorySyncServer` keeps everything in memory, and its idempotency cache and change log grow without bound. A real server must keep each key's result and payload for as long as any client may retry it (at least the longest offline window you support), must keep the result of any mutation that a later one names as `predecessor`, and needs log compaction for devices that come back after the log was trimmed (a full resync).
 - **Last arrival wins between people**, per field. There is no merge of concurrent text edits.
 - **No transport security.** `SyncTransport` is an interface; authentication and encryption in transit belong to your implementation.
@@ -122,7 +122,7 @@ Whatever the agent reads goes wherever the agent runs: with a cloud model, the f
 ## Use it
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/authored-sync-engine.git", from: "2.0.1")
+.package(url: "https://github.com/rajatslakhina/authored-sync-engine.git", from: "2.1.0")
 ```
 
 ```swift
