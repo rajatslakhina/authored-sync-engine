@@ -14,7 +14,7 @@ public struct SyncSummary: Hashable, Sendable {
     public let sent: Int
     /// Mutations the server applied.
     public let confirmed: Int
-    /// Mutations the server refused (agent writes superseded by a human).
+    /// Mutations the server refused (any reason).
     public let rejected: Int
     /// Remote changes applied to the local store.
     public let received: Int
@@ -56,7 +56,7 @@ public struct EngineState: Hashable, Sendable {
     public let outbox: [Mutation]
     /// Author-tagged history, oldest first.
     public let history: [HistoryEntry]
-    /// Agent writes the server refused, oldest first.
+    /// Writes the server refused, oldest first.
     public let conflicts: [ConflictRecord]
     public let consecutiveFailures: Int
     public let retryNotBefore: Date?
@@ -103,6 +103,9 @@ public struct EngineSnapshot: Hashable, Sendable, Codable {
     var history: [HistoryEntry]
     var conflicts: [ConflictRecord]
     var deferred: [FieldKey: RemoteChange]
+    /// Fields whose held-back changes included a person's write that a newer change replaced
+    /// (optional so snapshots from 2.0.0 still decode).
+    var deferredHuman: Set<FieldKey>?
     var nextMutationSequence: UInt64
     var nextTransactionID: UInt64
     var tick: UInt64
@@ -141,6 +144,9 @@ public actor SyncEngine {
     private var history: [HistoryEntry] = []
     private var conflicts: [ConflictRecord] = []
     private var deferred: [FieldKey: RemoteChange] = [:]
+    /// Fields whose held-back changes included a person's write, even if a newer change by an
+    /// agent replaced it in `deferred`.
+    private var deferredHuman: Set<FieldKey> = []
     private var nextMutationSequence: UInt64 = 1
     private var nextTransactionID: UInt64 = 1
     private var tick: UInt64 = 0
@@ -173,6 +179,7 @@ public actor SyncEngine {
         history = snapshot.history
         conflicts = snapshot.conflicts
         deferred = snapshot.deferred
+        deferredHuman = snapshot.deferredHuman ?? []
         nextMutationSequence = snapshot.nextMutationSequence
         nextTransactionID = snapshot.nextTransactionID
         tick = snapshot.tick
@@ -205,6 +212,7 @@ public actor SyncEngine {
     public func snapshot() -> EngineSnapshot {
         EngineSnapshot(deviceID: configuration.deviceID, store: store, outbox: outbox,
                        history: history, conflicts: conflicts, deferred: deferred,
+                       deferredHuman: deferredHuman,
                        nextMutationSequence: nextMutationSequence,
                        nextTransactionID: nextTransactionID, tick: tick, pullCursor: pullCursor,
                        consecutiveFailures: consecutiveFailures, retryNotBefore: retryNotBefore)
@@ -434,11 +442,13 @@ public actor SyncEngine {
                 let kept = RemoteChange(entity: mutation.entity, field: mutation.field,
                                         value: current.value, version: current.version,
                                         author: current.author ?? mutation.author, deviceID: "")
-                let keptIsHuman = current.author?.isHuman == true
+                // `supersededByHuman` means a person wrote the field after the agent's base, even
+                // if the value standing now is a later agent's: reads before it are stale.
+                let keptIsHuman = current.author?.isHuman == true || reason == .supersededByHuman
                 if hasPending(fieldKey) {
                     // A later local write stands for now; the server's value is applied once that
                     // write is answered, if it is still the newest.
-                    holdBack(kept)
+                    holdBack(kept, human: keptIsHuman)
                 } else {
                     // The refused value is known to be wrong: restore the server's value even if
                     // this device already recorded that version.
@@ -492,7 +502,7 @@ public actor SyncEngine {
             let known = store[change.entity]?[change.field]?.serverVersion ?? 0
             guard change.version > known else { continue }
             if hasPending(fieldKey) {
-                holdBack(change)
+                holdBack(change, human: change.author.isHuman)
             } else {
                 adopt(change, human: change.author.isHuman)
                 received += 1
@@ -502,17 +512,20 @@ public actor SyncEngine {
         return received
     }
 
-    /// Keep the newest change per field, whatever order the transport delivers them in.
-    private func holdBack(_ change: RemoteChange) {
+    /// Keep the newest change per field, whatever order the transport delivers them in, and
+    /// remember whether any held change was a person's, so collapsing never hides one.
+    private func holdBack(_ change: RemoteChange, human: Bool) {
         let fieldKey = FieldKey(entity: change.entity, field: change.field)
+        if human { deferredHuman.insert(fieldKey) }
         if (deferred[fieldKey]?.version ?? 0) < change.version { deferred[fieldKey] = change }
     }
 
     private func applyHeldBack(_ fieldKey: FieldKey) {
+        let sawHuman = deferredHuman.remove(fieldKey) != nil
         guard let change = deferred.removeValue(forKey: fieldKey) else { return }
         let known = store[fieldKey.entity]?[fieldKey.field]?.serverVersion ?? 0
         guard change.version > known else { return }
-        adopt(change, human: change.author.isHuman)
+        adopt(change, human: sawHuman || change.author.isHuman)
     }
 
     /// Callers guarantee `change` is newer than what this device holds, or (after a refusal) is

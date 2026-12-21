@@ -266,6 +266,98 @@ final class HardeningTests: XCTestCase {
         XCTAssertEqual(status, "web") // the held-back change survived the restore and is applied
     }
 
+    func testOnlyTheNextPushIsHeld() async throws {
+        let server = InMemorySyncServer()
+        let engine = makeEngine(server)
+        let write = await engine.userWrite(change("title", "held"), to: "t1")
+        _ = try XCTUnwrap(write.transaction)
+        await server.holdNextPush()
+        let syncing = Task { await engine.sync() }
+        try await waitUntilHeld(server)
+        let other = Mutation(key: IdempotencyKey(deviceID: "q", sequence: 1), transaction: 1, entity: "t2",
+                             field: "title", value: "not held", author: .user, baseVersion: 0, predecessor: nil)
+        let second = Task { try await server.push(PushBatch(deviceID: "q", mutations: [other])) }
+        let secondFinished = await eventually { await server.appliedCount == 1 }
+        XCTAssertTrue(secondFinished, "a second push was held too")
+        await server.releaseHeldPush() // also frees a wrongly held second push, so nothing hangs
+        let response = try await second.value
+        XCTAssertEqual(response.results[other.key], .applied(version: 1))
+        let report = await syncing.value
+        XCTAssertEqual(report.summary?.confirmed, 1)
+    }
+
+    func testWaitingForAPushThatIsAlreadyHeldReturnsAtOnce() async throws {
+        let server = InMemorySyncServer()
+        let engine = makeEngine(server)
+        let write = await engine.userWrite(change("title", "held"), to: "t1")
+        _ = try XCTUnwrap(write.transaction)
+        await server.holdNextPush()
+        let syncing = Task { await engine.sync() }
+        try await waitUntilHeld(server)
+        try await waitUntilHeld(server) // already held: must not wait for another push
+        await server.releaseHeldPush()
+        _ = await syncing.value
+    }
+
+    func testCancellingAWaitForAHeldPushReturnsWithoutOne() async throws {
+        let server = InMemorySyncServer()
+        let waiting = Task { await server.waitUntilPushIsHeld() }
+        waiting.cancel()
+        let returned = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { await waiting.value; return true }
+            group.addTask { try? await Task.sleep(for: .seconds(5)); return false }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        XCTAssertTrue(returned)
+    }
+
+    func testAnotherDevicesSeenKeyIsRefusedNotAnsweredFromTheCache() async throws {
+        let server = InMemorySyncServer()
+        let mutation = Mutation(key: IdempotencyKey(deviceID: "a", sequence: 1), transaction: 1, entity: "t1",
+                                field: "title", value: "x", author: .user, baseVersion: 0, predecessor: nil)
+        _ = try await server.push(PushBatch(deviceID: "a", mutations: [mutation]))
+        let replay = try await server.push(PushBatch(deviceID: "b", mutations: [mutation]))
+        XCTAssertEqual(replay.results[mutation.key],
+                       .rejected(.invalidMutation, current: ServerField(value: "x", version: 1, author: .user)))
+        let duplicates = await server.duplicateCount
+        XCTAssertEqual(duplicates, 0)
+    }
+
+    func testAPersonsChangeCollapsedBehindALaterAgentChangeStillMakesOldReadsStale() async throws {
+        let server = InMemorySyncServer()
+        let engine = makeEngine(server, retry: RetryPolicy(initialDelay: 1, maxDelay: 1, maxAttempts: 1))
+        try await seed(server, engine)                                          // v1
+        let read = await engine.read("t1")
+        _ = await engine.agentWrite(change("title", "A1"), to: "t1", agent: planner, basedOn: read)
+        await server.inject(.dropPushResponse)
+        _ = await engine.sync(ignoringBackoff: true)                           // A1 applied as v2, answer lost
+        try await server.write("Person's", to: "title", of: "t1", by: .user, fromDevice: "web")       // v3
+        try await server.write("Other agent", to: "title", of: "t1", by: .agent(AgentID("x")))       // v4
+        _ = await engine.sync(ignoringBackoff: true)                           // v3 and v4 held back as one
+        _ = await engine.retryParked()
+        _ = await engine.sync()                                                // v2 answered; v4 applied
+        let title = await engine.state().values["t1"]?["title"]
+        XCTAssertEqual(title, "Other agent")
+        let late = await engine.agentWrite(change("title", "A2"), to: "t1", agent: planner, basedOn: read)
+        XCTAssertEqual(late, .refused(.staleRead(field: "title")))
+    }
+
+    func testARefusalForAPersonsWriteMarksTheFieldEvenWhenAnAgentsValueStands() async throws {
+        let server = InMemorySyncServer()
+        let engine = makeEngine(server)
+        try await seed(server, engine)                                          // v1
+        let read = await engine.read("t1")
+        try await server.write("Person's", to: "title", of: "t1", by: .user, fromDevice: "web")       // v2
+        try await server.write("Other agent", to: "title", of: "t1", by: .agent(AgentID("x")))       // v3
+        _ = await engine.agentWrite(change("title", "A1"), to: "t1", agent: planner, basedOn: read)
+        let report = await engine.sync()
+        XCTAssertEqual(report.summary?.rejected, 1)
+        let late = await engine.agentWrite(change("title", "A2"), to: "t1", agent: planner, basedOn: read)
+        XCTAssertEqual(late, .refused(.staleRead(field: "title")))
+    }
+
     func testReadFromAnotherEngineIsRefused() async {
         let server = InMemorySyncServer()
         let first = makeEngine(server)

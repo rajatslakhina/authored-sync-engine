@@ -104,10 +104,13 @@ final class WriteTests: XCTestCase {
         let engine = makeEngine(InMemorySyncServer())
         _ = await engine.userWrite(change("title", "one"), to: "t1")
         _ = await engine.userWrite(change("title", "two"), to: "t1")
+        _ = await engine.userWrite(change("title", "three"), to: "t1")
         let outbox = await engine.state().outbox
-        XCTAssertEqual(outbox.count, 2)
-        guard outbox.count == 2 else { return }
+        XCTAssertEqual(outbox.count, 3)
+        guard outbox.count == 3 else { return }
+        XCTAssertNil(outbox[0].predecessor)
         XCTAssertEqual(outbox[1].predecessor, outbox[0].key)
+        XCTAssertEqual(outbox[2].predecessor, outbox[1].key)
     }
 
     func testAgentReadRecordsTheUnconfirmedLocalWriteItSaw() async {

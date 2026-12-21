@@ -46,6 +46,35 @@ final class ScenarioTests: XCTestCase {
         XCTAssertEqual(model.serverValues["task-1"]?["title"], "Offline edit 1")
     }
 
+    func testReconnectRequeuesParkedWritesAndSendsThem() async throws {
+        let model = try makeModel()
+        await model.start()
+        await model.run(scenario: "reconnect")
+        let state = try XCTUnwrap(model.state)
+        XCTAssertTrue(state.outbox.isEmpty)
+        XCTAssertEqual(state.consecutiveFailures, 0)
+        XCTAssertEqual(model.serverValues["task-2"]?["title"], "Offline edit 2")
+        XCTAssertTrue(model.events.contains { $0.contains("2 parked write(s) re-queued") })
+    }
+
+    func testRaceOnDeviceRefusesTheAgentLocally() async throws {
+        let model = try makeModel()
+        await model.start()
+        await model.raceOnDevice("task-1", humanTitle: "Mine", agentTitle: "Agent's")
+        XCTAssertEqual(model.state?.values["task-1"]?["title"], "Mine")
+        XCTAssertTrue(model.events.first?.contains("stale read") == true)
+    }
+
+    func testRetryParkedButtonRequeuesAndSyncs() async throws {
+        let model = try makeModel()
+        await model.start()
+        await model.run(scenario: "offline")
+        await model.server.clearFaults()
+        await model.retryParked()
+        XCTAssertEqual(model.state?.outbox.count, 0)
+        XCTAssertTrue(model.events.contains { $0.contains("Returned 2 parked mutation(s)") })
+    }
+
     func testUndoRestoresTheStatusAsThePersonsWrite() async throws {
         let model = try makeModel()
         await model.start()

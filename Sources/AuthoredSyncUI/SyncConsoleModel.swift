@@ -151,6 +151,9 @@ public final class SyncConsoleModel {
             await userEdit(first, title: "Offline edit 1")
             await userEdit(second, title: "Offline edit 2")
             for _ in 0..<3 { await syncNow() }
+        case "reconnect":
+            await run(scenario: "offline")
+            await setNetworkDown(false)
         case "undo":
             await agentEdit(first, field: "status", value: "done")
             await syncNow()

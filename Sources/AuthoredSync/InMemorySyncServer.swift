@@ -175,6 +175,10 @@ public actor InMemorySyncServer: SyncTransport {
         var answers: [IdempotencyKey: PushResult] = [:]
         for mutation in batch.mutations {
             let payload = Payload(mutation)
+            guard mutation.key.deviceID == batch.deviceID else {
+                answers[mutation.key] = .rejected(.invalidMutation, current: serverField(for: mutation))
+                continue
+            }
             if let seen = results[mutation.key] {
                 if seen.payload == payload {
                     duplicateCount = Saturating.increment(duplicateCount)
@@ -185,8 +189,7 @@ public actor InMemorySyncServer: SyncTransport {
                 continue
             }
             let current = fields[mutation.entity]?[mutation.field]
-            guard mutation.key.deviceID == batch.deviceID,
-                  mutation.baseVersion <= (current?.version ?? 0) else {
+            guard mutation.baseVersion <= (current?.version ?? 0) else {
                 answers[mutation.key] = .rejected(.invalidMutation, current: serverField(for: mutation))
                 continue
             }

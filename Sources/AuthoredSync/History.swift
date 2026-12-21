@@ -1,7 +1,8 @@
 import Foundation
 
 /// One author-tagged entry in the local change history. Every write made through the engine and
-/// every change received from the server gets one, so the app can show who changed what and undo
+/// every change received from the server gets one (except that several remote changes to one
+/// field, held back behind an unanswered local write, are recorded as the newest of them), so the app can show who changed what and undo
 /// an agent's change. Only the engine creates entries: their settlement bookkeeping is internal.
 public struct HistoryEntry: Hashable, Sendable, Codable, Identifiable {
     public struct Change: Hashable, Sendable, Codable {

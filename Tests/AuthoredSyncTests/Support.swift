@@ -68,6 +68,17 @@ func makeEngine(_ transport: any SyncTransport, clock: TestClock = TestClock(),
 
 struct NoPushHeld: Error {}
 
+/// Polls `condition` until it holds or `seconds` pass. Used only to observe that something did
+/// NOT block (where no latch exists to wait on); returns whether the condition held.
+func eventually(within seconds: Double = 5, _ condition: @Sendable () async -> Bool) async -> Bool {
+    let deadline = Date().addingTimeInterval(seconds)
+    while Date() < deadline {
+        if await condition() { return true }
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    return await condition()
+}
+
 /// Waits until the server holds a push, failing the test (instead of hanging) after 5 seconds.
 /// The sleep is only a bound; the wait itself is the server's latch.
 func waitUntilHeld(_ server: InMemorySyncServer, file: StaticString = #filePath,

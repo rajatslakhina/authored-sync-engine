@@ -29,6 +29,8 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(state.history.count, 1)
         XCTAssertEqual(state.history.first?.origin, .server)
         XCTAssertEqual(state.history.first?.status, .received)
+        let pushes = await server.pushCount
+        XCTAssertEqual(pushes, 0) // nothing to send, so no push request
     }
 
     func testOwnConfirmedWriteIsNotAppliedAgainWhenItComesBackInThePull() async throws {
