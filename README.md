@@ -14,14 +14,14 @@ Most offline-first sync layers settle conflicts with "last write wins", which as
 
 AuthoredSync handles all three, in a core module of about 1,300 lines of Swift (comments included) with no dependencies. The agent can be anything that reads and writes through the engine: an on-device model, a cloud model such as Claude, or a rules engine.
 
-> **Demo app:** (added after the companion repo is pushed)
+> **Demo app:** [authored-sync-engine-demo-app](https://github.com/rajatslakhina/authored-sync-engine-demo-app), an iPhone app that runs the race, offline, reconnect and undo scenarios on this package, with screenshots from a Simulator run.
 
 ## Why this matters
 
 An agent that edits user data is a second writer with different rights, and an engineering lead has to decide what those rights are before the first agent feature ships. AuthoredSync writes those decisions into code that every feature goes through:
 
 - **Authorship is data.** Every history entry and every outbox mutation records `.user` or `.agent(AgentID)`. The UI can show who changed what; undo can target the agent's changes.
-- **An agent must say what it read.** `agentWrite(_:to:agent:basedOn:)` takes the `EntityRead` the agent worked from. `EntityRead` has no public initializer and is not `Codable`, and an engine accepts only reads it produced itself, so code using the API cannot present a read newer than the one the agent saw.
+- **An agent must say what it read.** `agentWrite(_:to:agent:basedOn:)` takes the `EntityRead` the agent worked from. `EntityRead` has no public initializer and is not `Codable`, and an engine accepts only reads it produced itself, so a read cannot be forged or carried across a restore. The guarantee depends on your code passing the same read it gave the model: taking a fresh read after the model call defeats it.
 - **The server makes the final decision**, based on the author, base version and predecessor the client sends, so a second device or an older app version cannot skip the rule. The client also checks locally, so most stale agent writes are refused before they reach the network.
 - **Agents get an allowlist of fields.** An agent with no entry can write nothing (`AgentFieldAllowlist` fails closed).
 
@@ -64,16 +64,17 @@ An agent that edits user data is a second writer with different rights, and an e
 
 1. Refuse an empty write, or one that names a field twice.
 2. Refuse it if the `WritePolicy` denies any field to this author.
-3. For an agent: refuse it if the read came from another engine instance, if it was of another entity, or if a person changed any of the written fields on this device after the read (`staleRead`). This covers a local edit, a person's change pulled from the server, and a person's value restored after a refusal.
+3. For an agent: refuse it if the read came from another engine instance, if it was of another entity, or if a person changed any of the written fields on this device after the read (`staleRead`). This covers a local edit, a person's change pulled from the server (including one held back and then replaced by a newer agent change), and a refusal showing that a person wrote the field after the agent's base.
 4. Refuse it if it would put more than `maxPendingMutations` mutations in the outbox. A refused write records nothing.
 5. Otherwise apply it locally at once, add one history entry, and add one outbox mutation per field with the base version the writer saw and the unconfirmed local write it was stacked on, if there was one (`predecessor`).
 
 **On the server** (`InMemorySyncServer.push`), for each mutation in batch order:
 
-1. If the key has been seen with the same content, answer with the stored result without applying it again. If it was seen with different content, refuse it (`keyReused`).
-2. Refuse it (`invalidMutation`) if its key belongs to another device than the batch, or its base version is newer than the server's version of that field.
-3. The writer's *effective base* is the newer of its base version and the version its predecessor produced, counting the predecessor only if it came from the same device and wrote the same entity and field.
-4. A person's write applies. An agent's write applies unless the server has received a person's write to that field with a version newer than the effective base; then it is refused (`supersededByHuman`). Every refusal carries the server's current value, version and author.
+1. Refuse it (`invalidMutation`) if its key belongs to another device than the batch.
+2. If the key has been seen with the same content, answer with the stored result without applying it again. If it was seen with different content, refuse it (`keyReused`).
+3. Refuse it (`invalidMutation`) if its base version is newer than the server's version of that field.
+4. The writer's *effective base* is the newer of its base version and the version its predecessor produced, counting the predecessor only if it came from the same device and wrote the same entity and field.
+5. A person's write applies. An agent's write applies unless the server has received a person's write to that field with a version newer than the effective base; then it is refused (`supersededByHuman`). Every refusal carries the server's value, version and author at the time of the decision (a replayed refusal repeats the stored one).
 
 **During `sync()`:**
 
@@ -84,7 +85,7 @@ An agent that edits user data is a second writer with different rights, and an e
 5. Pull one page of up to `maxPullBatch` changes; the summary says whether more are waiting. A remote change to a field with no waiting local write is applied and recorded in history with its author. A remote change to a field that still has a waiting local write is held back (newest version wins), and applied after that write is answered, if it is still newer.
 6. After every attempt, successful or not, drop the oldest settled history entries beyond `historyRetention`. An entry with an unanswered mutation is never dropped.
 
-**Undo** records a `.user` write with the old values of the fields the server did not refuse. It waits for the server's answer first (`awaitingServer`): a compensating write sent before the answer could replace a person's newer edit that the server is about to protect by refusing the original. It is refused if any of those fields was written since (`overwrittenSince`), so it does not wipe a later edit.
+**Undo** records a `.user` write with the old values of the fields the server did not refuse. It waits for the server's answer first (`awaitingServer`): a compensating write sent before the answer could replace a person's newer edit that the server is about to protect by refusing the original. It is refused if any of those fields was written since (`overwrittenSince`), so it does not wipe a later edit this device has already received. An undo is a person's write, so an edit made on another device that has not reached this phone yet is overwritten by it (last arrival wins between people).
 
 ## Design decisions and the alternatives I rejected
 
@@ -94,17 +95,19 @@ An agent that edits user data is a second writer with different rights, and an e
 - **Predecessor keys instead of rebasing.** A write stacked on an unconfirmed local write names that write's key. Without it, a person's quick edit followed by an agent suggestion in the same batch would look stale to the server (the agent "saw" only the old version) and be refused for no reason. Rejected: rewriting base versions in the outbox when an earlier write is confirmed, which does not work when both are in the same batch.
 - **Stable keys, checked content, one batch in flight.** Keys come from a per-device sequence number that survives restarts (`snapshot()`), so a retry after a lost response is deduplicated. The server also stores what each key was used for, so a key reused for different content (an old snapshot restored, two installs sharing a device ID) is refused rather than silently answered from the cache. One batch in flight per engine keeps ordering simple. Rejected: random UUIDs generated at send time (a retry after a crash gets a new key), and pipelined batches (ordering then depends on the transport).
 - **A parked mutation blocks its entity.** When a mutation runs out of retries it stays in the outbox and later writes to the same entity wait behind it (head-of-line blocking), while other entities keep syncing. Rejected: skipping it, which would let a later write reach the server before an earlier one.
-- **Undo records a new user write, and only after the server's answer.** It syncs like any other edit, so other devices see it. Rejected: rewinding history, which other devices cannot see, and undoing immediately, which can erase a person's edit (see the rule above).
+- **Undo records a new user write, and only after the server's answer.** It syncs like any other edit, so other devices see it. Rejected: rewinding history, which other devices cannot see, and undoing before the server's answer, which can erase a person's edit that the server was about to protect (see the rule above).
 - **Backpressure and paging instead of unbounded queues.** The outbox has a hard limit (`maxPendingMutations`), pulls are paged (`maxPullBatch`), and history and the conflict log are pruned. A device that stays offline for a week refuses new writes once the limit is reached, rather than growing without bound.
 
 ## Honest limits
 
+- **The read must be the one the agent saw.** The engine cannot tell whether the `EntityRead` passed to `agentWrite` is the one the model was given. Take the read once, give it to the model, and pass that same value; a fresh read taken after the model call carries a current base and defeats the check.
+- **Undo follows last-arrival-wins between people.** It refuses to overwrite a later write this device knows about, but an edit made on another device and not yet pulled is overwritten.
 - **Scope of the guarantee.** An agent's write is refused when the *server* has already received a person's newer write to that field. A person's edit that is still offline on another device when the agent's write arrives wins later (a person's write always applies), but in between, other devices briefly see the agent's value.
 - **The server trusts what the client asserts.** `author`, base version and predecessor come from the client. The reference server checks that keys and predecessors belong to the batch's device and that a base version is not newer than the field, but a real server must authenticate which principal (the person or an agent) sent each write; otherwise a modified client can label an agent's write as the person's.
 - **The agent allowlist is enforced on the client.** A real server should check it too.
-- **Device IDs must be unique per install, and the snapshot saved after every write.** If the app restores an older snapshot (or two installs share a device ID), sequence numbers repeat. The server then refuses the reused keys (`keyReused`) and the phone shows the server's value, so the write is reported rather than lost silently, but it is not applied. Save `snapshot()` after every write and every sync.
+- **Device IDs must be unique per install, and the snapshot saved after every write.** If the app restores an older snapshot (or two installs share a device ID), sequence numbers repeat. The server then refuses the reused keys (`keyReused`) and the phone shows the server's value, so the write is reported rather than lost silently, but it is not applied, and every later write from this install is refused the same way until its sequence passes the old one; there is no automatic recovery. Save `snapshot()` after every write and every sync.
 - **A multi-field agent write is not atomic.** The server decides each field separately, so an agent setting title and status together can see one applied and one refused (`HistoryEntry.Status.rejected(fields:)`).
-- **Transport failures spend the retry budget.** With the defaults (5 attempts; backoff 1, 2, 4 and 8 s) five failed pushes in a row park every waiting write, which is about 15 seconds of outage if the app syncs as soon as the backoff allows. Parked writes are not retried automatically; remote changes to their fields stay held back meanwhile. Call `retryParked()` when connectivity returns (the demo does this when the network comes back).
+- **Transport failures spend the retry budget.** With the defaults (5 attempts; backoff 1, 2, 4 and 8 s) five failed pushes in a row park every write that was in those five batches (up to `maxBatchSize`, 50 by default, per push), which is about 15 seconds of outage if the app syncs as soon as the backoff allows; writes outside those batches park later. Parked writes are not retried automatically; remote changes to their fields stay held back meanwhile. Call `retryParked()` when connectivity returns (the demo does this when the network comes back).
 - **No SwiftData adapter ships.** iOS 27's SwiftData history APIs could back this store; this package keeps its own store in memory and persists through `EngineSnapshot` (`Codable`).
 - **The reference server is not production.** `InMemorySyncServer` keeps everything in memory, and its idempotency cache and change log grow without bound. A real server must keep each key's result and payload for as long as any client may retry it (at least the longest offline window you support), must keep the result of any mutation that a later one names as `predecessor`, and needs log compaction for devices that come back after the log was trimmed (a full resync).
 - **Last arrival wins between people**, per field. There is no merge of concurrent text edits.
@@ -119,7 +122,7 @@ Whatever the agent reads goes wherever the agent runs: with a cloud model, the f
 ## Use it
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/authored-sync-engine.git", from: "2.0.0")
+.package(url: "https://github.com/rajatslakhina/authored-sync-engine.git", from: "2.0.1")
 ```
 
 ```swift
@@ -152,4 +155,4 @@ try save(await engine.snapshot())
 
 ## Verification
 
-Verification facts are filled in at release from the logs of the run on the released commit.
+Each release's [GitHub Release notes](https://github.com/rajatslakhina/authored-sync-engine/releases) record how that exact commit was verified: a clean build with warnings as errors, the test run, the mutation run (`scripts/mutation-test.py`, which breaks the library one load-bearing line at a time and requires a test to fail for every mutant), and the demo app's Simulator run. CI ([Actions](https://github.com/rajatslakhina/authored-sync-engine/actions)) runs the macOS build and tests, the iOS Simulator build of both modules, and the full mutation check on every push to `main`.
